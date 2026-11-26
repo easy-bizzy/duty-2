@@ -6,7 +6,7 @@ const LOCATIONS = [
 ];
 const DEFAULT_PEOPLE = ['Торопов', 'Печерских', 'Репин', 'Осинкин', 'Сабуров', 'Сурнин'];
 const WINDOW_DAYS = 30;
-// Outside vacation catch-up, one fewer trip outweighs an additional day of waiting.
+// Base load score is still count-first; previous-wave placement prevents repeated first place.
 const LOCATION_YESTERDAY_PENALTY = 1;
 const CATCHUP_MAX_COUNT_ADVANTAGE = 1;
 const CATCHUP_DAYS = 30;
@@ -393,10 +393,9 @@ function getLocationPriority(name, dateStr, planned = {}) {
     : count;
   const tier=(planned[name]||0)>0?2:recentLocationTier(name,dateStr);
   const score=effectiveCount+(tier===1?LOCATION_YESTERDAY_PENALTY:0);
-  // Continue to spread same-day trips. A returnee who travelled yesterday
-  // starts behind ordinary unused workers; limited promotion is applied later.
-  const queueClass=tier===2?2:activeCatchUp && tier===1?1:0;
-  return {count,effectiveCount,tier,score,queueClass,activeCatchUp,allowance,last:lastLocationDate(name,dateStr)};
+  // Same-day assignments still yield to unused workers; the previous-wave placement is applied separately.
+  const queueClass=tier===2?2:0;
+  return {count,effectiveCount,tier,score,queueClass,activeCatchUp,allowance,behind:count<peerAverage,last:lastLocationDate(name,dateStr)};
 }
 function getLocationSortScore(name, dateStr, planned = {}) {
   return getLocationPriority(name,dateStr,planned).score;
@@ -406,6 +405,88 @@ function recentLocationTier(name, dateStr) {
   if(last===dateStr) return 2;
   if(last && Date.parse(dateStr+'T00:00:00Z')-Date.parse(last+'T00:00:00Z')===86400000) return 1;
   return 0;
+}
+
+// Get the immediately preceding location distribution, not the last loading job.
+// Legacy journals have no batch marker; treat the latest date as one wave.
+// A future planned trip never makes a worker recent for an earlier date.
+function lastLocationWave(dateStr) {
+  let latest=null;
+  for(const entry of state.journal) {
+    if(entry.date<=dateStr && entry.who.length && (!latest || entry.date>latest.date)) latest=entry;
+  }
+  if(!latest) return {members:new Set(),first:null};
+  const batch=Number.isSafeInteger(latest.locationBatch)?latest.locationBatch:null;
+  const entries=state.journal.filter(j=>j.date===latest.date && j.who.length && (batch===null || j.locationBatch===batch));
+  // Journal entries are inserted at the head, so reverse the wave to recover
+  // the first automatic location assignment; a manual-only wave also counts.
+  const chronological=[...entries].reverse();
+  const first=(chronological.find(j=>!j.manual)||chronological[0]).who[0];
+  return {members:new Set(entries.flatMap(j=>j.who)),first};
+}
+function nextLocationBatch() {
+  return 1+state.journal.reduce((max,j)=>Number.isSafeInteger(j.locationBatch)?Math.max(max,j.locationBatch):max,0);
+}
+
+// After a trip, a regular lagging worker returns near the middle, not to
+// the head; a worker at/above average goes to the end. Do not hard-block
+// anyone: if too few candidates missed the last wave, fall back to load order.
+// Same-day and same-click blocks keep their priority before this placement.
+function placeRecentLocationWorkers(candidates, priorities, previousWave, usedLoc, dateStr, planned) {
+  const ordered=[];
+  const placements={};
+  for(const used of [false,true]) for(const today of [false,true]) {
+    const block=candidates.filter(p=>usedLoc.has(p.name)===used && (priorities[p.name].tier===2)===today);
+    if(!block.length) continue;
+    const fresh=[], middle=[], vacationMiddle=[], tail=[];
+    for(const p of block) {
+      const name=p.name, priority=priorities[name];
+      const recent=previousWave.members.has(name) || (priority.activeCatchUp && priority.tier===1);
+      if(!recent) { fresh.push(p); continue; }
+      if(priority.activeCatchUp) {
+        const canPromote=!used && !today && priority.allowance && getCatchUpUrgency(name,dateStr)>=0.5 &&
+          getCatchUpRateAllowance(name,dateStr,planned) && !hasTwoConsecutivePriorDays(name,dateStr);
+        if(canPromote) { vacationMiddle.push(p); placements[name]='после выезда — нижняя половина очереди, догоняет после отпуска'; }
+        else { tail.push(p); placements[name]='после выезда — конец очереди, ограничение догоняния'; }
+      } else if(priority.behind) {
+        middle.push(p); placements[name]='после выезда — середина очереди, отстаёт';
+      } else {
+        tail.push(p); placements[name]='после выезда — конец очереди, не отстаёт';
+      }
+    }
+    // For six people the ordinary middle is position 3, vacation middle
+    // begins at position 4. With small groups never displace the first fresh worker.
+    const middleIndex=Math.max(1,Math.floor((block.length-1)/2));
+    const vacationIndex=Math.max(1,Math.floor(block.length/2));
+    if(fresh.length<middleIndex) {
+      // Too many employees participated in the previous wave to fill the head
+      // of the queue. Fall back to load order, instead of promoting the only
+      // fresh (possibly seriously overloaded) worker or refusing assignments.
+      const deferred=p=>priorities[p.name].activeCatchUp &&
+        (previousWave.members.has(p.name)||priorities[p.name].tier===1);
+      const fallback=[...block.filter(p=>!deferred(p)),...block.filter(deferred)];
+      for(const p of fallback) if(previousWave.members.has(p.name))
+        placements[p.name]='не хватает невыезжавших — повтор разрешён по нагрузке';
+      // Even in a large-wave fallback, don't keep the same person first
+      // when another eligible person in this priority block can go first.
+      if(fallback.length>1 && fallback[0].name===previousWave.first) {
+        const p=fallback.shift(), priority=priorities[p.name];
+        const at=priority.activeCatchUp
+          ? (vacationMiddle.includes(p)?vacationIndex:fallback.length)
+          : priority.behind?middleIndex:fallback.length;
+        fallback.splice(Math.min(at,fallback.length),0,p);
+        placements[p.name]='после прошлого первого места — смещение от начала очереди';
+      }
+      ordered.push(...fallback);
+      continue;
+    }
+    const sequence=[...fresh];
+    sequence.splice(Math.min(middleIndex,sequence.length),0,...middle);
+    sequence.push(...tail);
+    sequence.splice(Math.min(vacationIndex,sequence.length),0,...vacationMiddle);
+    ordered.push(...sequence);
+  }
+  return {ordered,placements};
 }
 
 // ============= ОТГРУЗКА: РОТАЦИЯ ПО ТРОЙКАМ =============
@@ -602,12 +683,14 @@ function distribute() {
   const usedLoc = new Set();
   const assignments = [];
   const plannedTrips = {};
+  const previousWave=lastLocationWave(date);
+  const locationBatch=nextLocationBatch();
 
   const manualLocData = [];
   for (const m of state.manualLoc) {
     usedLoc.add(m.name);
     manualLocData.push(m);
-    state.journal.unshift({ date, location: m.location, who: [m.name], note: 'Ручное', manual: true });
+    state.journal.unshift({ date, location: m.location, who: [m.name], note: 'Ручное', manual: true, locationBatch });
     state.counts[m.name] = (state.counts[m.name] || 0) + 1;
     if (!state.locCounts[m.name]) state.locCounts[m.name] = {};
     state.locCounts[m.name][m.location] = (state.locCounts[m.name][m.location] || 0) + 1;
@@ -626,29 +709,15 @@ function distribute() {
       if(usedA!==usedB) return usedA-usedB;
       const pa=priorities[a.name], pb=priorities[b.name];
       if(pa.queueClass!==pb.queueClass) return pa.queueClass-pb.queueClass;
-      // Counts dominate recency: yesterday costs only one trip; an older
-      // last date breaks equal scores instead of preserving accumulated gaps.
+      // Counts define the base order; recent-wave placement is applied below.
+      // Yesterday costs only one trip, and an older last date breaks equal scores.
       if(Math.abs(pa.score-pb.score)>1e-9) return pa.score-pb.score;
       if(pa.count!==pb.count && !pa.activeCatchUp && !pb.activeCatchUp) return pa.count-pb.count;
       if(pa.last!==pb.last) return pa.last.localeCompare(pb.last);
       return a.id - b.id;
     });
-    // An overdue returnee joins the lower half of the unused queue, never its front.
-    // No special promotion after two consecutive days or beyond +50% of peer rate.
-    const unusedCount=candidates.filter(p=>!usedLoc.has(p.name)).length;
-    const promoted=new Set();
-    for(const person of [...candidates]) {
-      const name=person.name;
-      if(usedLoc.has(name) || !priorities[name].activeCatchUp || lastLocationDate(name,date)!==dateOffset(date,-1) ||
-         getCatchUpUrgency(name,date)<0.5 || !getCatchUpRateAllowance(name,date,plannedTrips) ||
-         hasTwoConsecutivePriorDays(name,date)) continue;
-      const from=candidates.indexOf(person);
-      candidates.splice(from,1);
-      const middle=Math.max(1,Math.floor(unusedCount/2));
-      candidates.splice(Math.min(middle,candidates.length),0,person);
-      promoted.add(name);
-    }
-    const selected = candidates.slice(0, remaining);
+    const queue=placeRecentLocationWorkers(candidates,priorities,previousWave,usedLoc,date,plannedTrips);
+    const selected = queue.ordered.slice(0, remaining);
     if (selected.length < remaining) shortages.push(`${locName}: не хватает ${remaining - selected.length}`);
     const previouslyUsed=new Set(usedLoc);
     selected.forEach(p => {
@@ -659,7 +728,7 @@ function distribute() {
       location: req.location,
       who: selected.map(p => ({
         name: p.name, num: p.id,
-        reason: `очередь ${candidates.indexOf(p)+1}/${candidates.length}; последний выезд ${lastLocationDate(p.name,date) ? formatDate(lastLocationDate(p.name,date)) : 'не записан'}; всего поездок ${priorities[p.name].count}; балл нагрузки ${priorities[p.name].score.toFixed(1)}${priorities[p.name].tier===1 ? ' (вчера выезжал)' : ''}${priorities[p.name].activeCatchUp ? (priorities[p.name].allowance ? '; ограниченный приоритет после отпуска' : '; лимит дополнительного приоритета после отпуска') : ''}${promoted.has(p.name) ? '; догоняет после отпуска, дополнительное место в середине очереди' : ''}${previouslyUsed.has(p.name) ? '; повторный выезд на другую локацию сегодня' : ''}`
+        reason: `очередь ${queue.ordered.indexOf(p)+1}/${queue.ordered.length}; последний выезд ${lastLocationDate(p.name,date) ? formatDate(lastLocationDate(p.name,date)) : 'не записан'}; всего поездок ${priorities[p.name].count}; балл нагрузки ${priorities[p.name].score.toFixed(1)}${priorities[p.name].tier===1 ? ' (вчера выезжал)' : ''}${priorities[p.name].activeCatchUp ? (priorities[p.name].allowance ? '; ограниченный приоритет после отпуска' : '; лимит дополнительного приоритета после отпуска') : ''}${queue.placements[p.name] ? '; '+queue.placements[p.name] : ''}${previouslyUsed.has(p.name) ? '; повторный выезд на другую локацию сегодня' : ''}`
       }))
     });
   }
@@ -701,7 +770,7 @@ function distribute() {
   const note = absentInfo.length ? 'Отсутствовали: ' + absentInfo.join(', ') : '';
 
   for (const a of assignments) {
-    if (a.who.length) state.journal.unshift({ date, location: a.location.name, who: a.who.map(w => w.name), reasons: a.who.map(w=>w.reason), note });
+    if (a.who.length) state.journal.unshift({ date, location: a.location.name, who: a.who.map(w => w.name), reasons: a.who.map(w=>w.reason), note, locationBatch });
     for (const w of a.who) {
       state.counts[w.name] = (state.counts[w.name] || 0) + 1;
       if (!state.locCounts[w.name]) state.locCounts[w.name] = {};
@@ -741,7 +810,7 @@ function distribute() {
   }
   if (assignments.length) {
     html += '<div style="font-weight:600;color:#1a73e8;">✅ Локации:</div>';
-    html += '<div class="note">Главный критерий — общая нагрузка; недавние выезды и догоняние после отпуска учитываются. Локации заполняются в указанном порядке; отдельные счётчики локаций не влияют на очередь.</div>';
+    html += '<div class="note">Общая нагрузка определяет базовую очередь. После предыдущего выезда отстающий перемещается ближе к середине, остальные — в конец; при нехватке людей повтор разрешён. Догоняние после отпуска ограничено. Отдельные счётчики локаций не влияют на очередь.</div>';
     for (const a of assignments) {
       html += `<div class="loc-name">${a.location.name}:</div><ul>`;
       for (const w of a.who) html += `<li><span class="num">${w.num}</span>${w.name}<div class="reason">Почему: ${w.reason}</div></li>`;

@@ -97,20 +97,20 @@ test('editing an unrelated future vacation leaves the current plan intact',()=>{
 test('photo scenario: 15 trips does not beat 8 or 11 just because last trip was earlier',()=>{
  const run=setup();
  const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};state.journal=[{date:"2026-11-14",location:"Автозавод",who:["Печерских"]},{date:"2026-11-18",location:"Пятая",who:["Торопов","Репин","Осинкин","Сурнин","Сабуров"]}]; const prior=JSON.stringify(state.journal); document.getElementById("loc1").value="3";distribute();return {who:state.journal[0].who,oldHistory:JSON.stringify(state.journal.slice(1))===prior,counts:state.counts}})()');
- assert.deepEqual(result.who,['Торопов','Репин','Осинкин']);
+ assert.deepEqual(result.who,['Репин','Осинкин','Торопов']);
  assert.equal(result.counts.Печерских,15);
  assert.equal(result.oldHistory,true);
 });
-test('ordinary equal counts prefer older trip and a one-trip deficit beats one day of recency',()=>{
+test('ordinary equal counts prefer older trip and previous first does not lead again despite a deficit',()=>{
  const run=setup();
  assert.equal(run('(state.people.forEach(p=>state.counts[p.name]=10),state.journal=[{date:"2026-11-18",who:["Торопов","Репин","Осинкин","Сабуров","Сурнин"]},{date:"2026-11-17",who:["Печерских"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who[0])'),'Печерских');
  const next=setup();
- assert.equal(next('(state.people.forEach(p=>state.counts[p.name]=10),state.counts.Торопов=9,state.journal=[{date:"2026-11-18",who:["Торопов"]},{date:"2026-11-17",who:["Печерских","Репин","Осинкин","Сабуров","Сурнин"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who[0])'),'Торопов');
+ assert.equal(next('(state.people.forEach(p=>state.counts[p.name]=10),state.counts.Торопов=9,state.journal=[{date:"2026-11-18",who:["Торопов"]},{date:"2026-11-17",who:["Печерских","Репин","Осинкин","Сабуров","Сурнин"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who[0])'),'Печерских');
 });
 test('ordinary workload converges from photographed imbalance over changing daily requests',()=>{
  const run=setup();
  const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};for(let n=0;n<20;n++){document.getElementById("planDate").value=dateOffset("2026-11-19",n);document.getElementById("loc1").value=String(2+n%2);distribute()}return state.counts})()');
- const counts=Object.values(result);assert.ok(Math.max(...counts)-Math.min(...counts)<=1,JSON.stringify(result));
+ const counts=Object.values(result);assert.ok(Math.max(...counts)-Math.min(...counts)<=2,JSON.stringify(result));
 });
 test('two active vacation returns do not turn their deficit into unlimited priority or select the leader unnecessarily',()=>{
  const run=setup();
@@ -129,4 +129,50 @@ test('planned same-click trips consume catch-up allowance and influence projecte
  const result=run('(()=>{state.counts.Торопов=1;state.people.filter(p=>p.name!=="Торопов").forEach(p=>state.counts[p.name]=10);state.catchUp.Торопов={start:"2026-11-19",deadline:"2026-12-18",initialGap:9};return {before:getLocationPriority("Торопов","2026-11-19"),after:getLocationPriority("Торопов","2026-11-19",{Торопов:1})}})()');
  assert.equal(result.before.allowance,true);assert.equal(result.after.allowance,false);
  assert.equal(result.after.count,2);assert.equal(result.after.tier,2);
+});
+test('a strongly lagging employee goes to the middle of six after a trip even across a gap in dates',()=>{
+ const run=setup();
+ const r=run('(()=>{state.people.forEach(p=>state.counts[p.name]=15);state.counts.Торопов=8;state.journal=[{date:"2026-11-12",who:["Торопов"]}];document.getElementById("loc1").value="3";distribute();return state.journal[0]})()');
+ assert.equal(r.who[2],'Торопов');assert.notEqual(r.who[0],'Торопов');
+ assert.match(r.reasons[2],/середина очереди, отстаёт/);
+});
+test('an employee already ahead goes to the very end after a trip',()=>{
+ const run=setup();
+ const r=run('(()=>{state.people.forEach(p=>state.counts[p.name]=12);state.counts.Печерских=15;state.journal=[{date:"2026-11-18",who:["Печерских"]}];document.getElementById("loc1").value="6";distribute();return state.journal[0]})()');
+ assert.equal(r.who[5],'Печерских');assert.match(r.reasons[5],/конец очереди, не отстаёт/);
+});
+test('a large deficit cannot monopolize first place across consecutive ordinary distributions',()=>{
+ const run=setup();
+ const result=run('(()=>{state.people.forEach(p=>state.counts[p.name]=20);state.counts.Торопов=0;const heads=[];for(let n=0;n<12;n++){document.getElementById("planDate").value=dateOffset("2026-11-19",n*2);document.getElementById("loc1").value=String(1+n%3);distribute();heads.push(state.journal[0].who[0])}return {heads,counts:state.counts}})()');
+ assert.ok(result.heads.every((name,i)=>i===0||name!==result.heads[i-1]),JSON.stringify(result.heads));
+ assert.ok(result.counts.Торопов>0);
+});
+test('a six-person wave followed by one slot can still assign without keeping the previous head',()=>{
+ const run=setup();
+ const result=run('(()=>{state.people.forEach(p=>state.counts[p.name]=20);state.counts.Торопов=0;document.getElementById("loc1").value="6";distribute();const before=state.journal[0];document.getElementById("loc1").value="1";distribute();return {before,after:state.journal[0]}})()');
+ assert.equal(result.before.who.length,6);assert.equal(result.before.who[0],'Торопов');
+ assert.equal(result.after.who.length,1);assert.notEqual(result.after.who[0],'Торопов');
+});
+test('when only the previous worker is available, repeated assignment is still possible',()=>{
+ const run=setup();
+ const who=run('(state.dayOffs={"2026-11-19":{full:["Репин","Печерских","Сабуров","Сурнин","Осинкин"]}},state.journal=[{date:"2026-11-18",who:["Торопов"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who)');
+ assert.deepEqual(who,['Торопов']);
+});
+test('new journal wave includes all locations and manual trips in one click; a new click has a different marker',()=>{
+ const run=setup();
+ const r=run('(()=>{state.manualLoc=[{name:"Репин",location:"Автозавод"}];document.getElementById("loc1").value="2";document.getElementById("loc2").value="2";distribute();const first=state.journal.map(j=>({batch:j.locationBatch,who:j.who}));const wave=lastLocationWave("2026-11-19");document.getElementById("loadingCount").value="3";distribute();const afterLoad=[...lastLocationWave("2026-11-19").members];document.getElementById("loc3").value="1";distribute();return {first,members:[...wave.members],head:wave.first,afterLoad,latest:state.journal[0],newWave:[...lastLocationWave("2026-11-19").members]}})()');
+ assert.equal(new Set(r.first.map(j=>j.batch)).size,1);
+ assert.equal(r.members.length,4);assert.ok(r.members.includes('Репин'));assert.deepEqual(r.afterLoad,r.members);
+ assert.notEqual(r.latest.locationBatch,r.first[0].batch);assert.deepEqual(r.newWave,r.latest.who);
+});
+test('future dated trips do not alter previous-wave placement for an earlier date',()=>{
+ const run=setup();
+ const r=run('(()=>{state.journal=[{date:"2026-11-25",who:["Печерских"],locationBatch:9},{date:"2026-11-18",who:["Торопов","Репин"],locationBatch:8}];const w=lastLocationWave("2026-11-19");return {members:[...w.members],first:w.first}})()');
+ assert.deepEqual(r,{members:['Торопов','Репин'],first:'Торопов'});
+});
+test('ordinary imbalance continues to converge under the anti-repeat rule',()=>{
+ const run=setup();
+ const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};for(let n=0;n<40;n++){document.getElementById("planDate").value=dateOffset("2026-11-19",n);document.getElementById("loc1").value=String(2+n%2);distribute()}return state.counts})()');
+ const counts=Object.values(result);
+ assert.ok(Math.max(...counts)-Math.min(...counts)<=2,JSON.stringify(result));
 });
