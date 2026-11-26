@@ -6,8 +6,9 @@ const LOCATIONS = [
 ];
 const DEFAULT_PEOPLE = ['Торопов', 'Печерских', 'Репин', 'Осинкин', 'Сабуров', 'Сурнин'];
 const WINDOW_DAYS = 30;
-// Vacation priority is limited to 1.5 times the peers' trip rate after return.
-const VACATION_QUEUE_BOOST_DAYS = 1.5;
+// Outside vacation catch-up, one fewer trip outweighs an additional day of waiting.
+const LOCATION_YESTERDAY_PENALTY = 1;
+const CATCHUP_MAX_COUNT_ADVANTAGE = 1;
 const CATCHUP_DAYS = 30;
 const DEFAULT_PIN = '1234';
 const PIN_SESSION_MIN = 5;
@@ -279,9 +280,9 @@ function applyDailyCatchUp() {
   }
   saveState();
 }
-function getPeerAverageTrips(name) {
+function getPeerAverageTrips(name, planned = {}) {
   const peers=state.people.filter(p=>p.name!==name);
-  return peers.length ? peers.reduce((total,p)=>total+(state.counts[p.name]||0),0)/peers.length : 0;
+  return peers.length ? peers.reduce((total,p)=>total+(state.counts[p.name]||0)+(planned[p.name]||0),0)/peers.length : 0;
 }
 function dateOffset(iso,days) {
   const date=new Date(iso+'T00:00:00Z'); date.setUTCDate(date.getUTCDate()+days);
@@ -305,10 +306,10 @@ function getCatchUpUrgency(name,dateStr) {
   const remainingTarget=plan.initialGap*Math.max(0,1-(elapsed+1)/CATCHUP_DAYS);
   return Math.max(0,getPeerAverageTrips(name)-(state.counts[name]||0)-remainingTarget);
 }
-function getCatchUpRateAllowance(name,dateStr) {
+function getCatchUpRateAllowance(name,dateStr,planned = {}) {
   const plan=state.catchUp[name];
   if(!plan || !plan.start || dateStr<plan.start || dateStr>plan.deadline) return false;
-  const trips=person=>state.journal.reduce((sum,j)=>sum+(j.date>=plan.start && j.date<=dateStr && j.who.includes(person)?1:0),0);
+  const trips=person=>state.journal.reduce((sum,j)=>sum+(j.date>=plan.start && j.date<=dateStr && j.who.includes(person)?1:0),0)+(planned[person]||0);
   const peers=state.people.filter(p=>p.name!==name);
   const peerRate=peers.reduce((sum,p)=>sum+trips(p.name),0)/Math.max(1,peers.length);
   return trips(name)+1<=1+1.5*peerRate+1e-9;
@@ -377,15 +378,28 @@ function checkVacationReturn(name, dateStr) {
 
 // ============= БАЛЛЫ ПО ЛОКАЦИИ =============
 // ============= СОРТИРОВКА ЛОКАЦИЙ =============
-function getLocationSortScore(name, dateStr) {
+function getLocationPriority(name, dateStr, planned = {}) {
+  // Normalize old catch-up records before using their calendar bounds.
   if(state.catchUp[name]) getCatchUpUrgency(name,dateStr);
-  const last = lastLocationDate(name, dateStr);
-  const age = last ? Math.max(0, (Date.parse(dateStr+'T00:00:00Z') - Date.parse(last+'T00:00:00Z')) / 86400000) : 365;
-  const behind = (state.counts[name] || 0) < getPeerAverageTrips(name);
-  const vacationBoost = state.catchUp[name] && behind && getCatchUpRateAllowance(name,dateStr) ? VACATION_QUEUE_BOOST_DAYS : 0;
-  // A small count tie-breaker also helps ordinary workers with fewer trips.
-  const countBalance = Math.max(-1, Math.min(1, getDeviationLocation(name))) * 0.15;
-  return -age - vacationBoost + countBalance;
+  const count=(state.counts[name]||0)+(planned[name]||0);
+  const peerAverage=getPeerAverageTrips(name,planned);
+  const plan=state.catchUp[name];
+  const activeCatchUp=!!(plan && dateStr>=plan.start && dateStr<=plan.deadline && count<peerAverage);
+  const allowance=activeCatchUp && getCatchUpRateAllowance(name,dateStr,planned);
+  // A vacation deficit must not become an unlimited priority. During catch-up,
+  // treat the returnee as near the peer average, at most one trip below it.
+  const effectiveCount=activeCatchUp
+    ? Math.max(count,peerAverage-(allowance?CATCHUP_MAX_COUNT_ADVANTAGE:0))
+    : count;
+  const tier=(planned[name]||0)>0?2:recentLocationTier(name,dateStr);
+  const score=effectiveCount+(tier===1?LOCATION_YESTERDAY_PENALTY:0);
+  // Continue to spread same-day trips. A returnee who travelled yesterday
+  // starts behind ordinary unused workers; limited promotion is applied later.
+  const queueClass=tier===2?2:activeCatchUp && tier===1?1:0;
+  return {count,effectiveCount,tier,score,queueClass,activeCatchUp,allowance,last:lastLocationDate(name,dateStr)};
+}
+function getLocationSortScore(name, dateStr, planned = {}) {
+  return getLocationPriority(name,dateStr,planned).score;
 }
 function recentLocationTier(name, dateStr) {
   const last=lastLocationDate(name,dateStr);
@@ -587,6 +601,7 @@ function distribute() {
   const shortages = [];
   const usedLoc = new Set();
   const assignments = [];
+  const plannedTrips = {};
 
   const manualLocData = [];
   for (const m of state.manualLoc) {
@@ -604,14 +619,18 @@ function distribute() {
     const manualNames = new Set(manualHere.map(m=>m.name));
     const remaining = Math.max(0,req.need-manualHere.length);
     const candidates = state.people.filter(p => !manualNames.has(p.name) && canGoToLocation(p.name, date));
+    const priorities=Object.fromEntries(candidates.map(p=>[p.name,getLocationPriority(p.name,date,plannedTrips)]));
     candidates.sort((a, b) => {
       // Spread one click over the whole crew first, then reuse people for another location.
       const usedA=usedLoc.has(a.name)?1:0, usedB=usedLoc.has(b.name)?1:0;
       if(usedA!==usedB) return usedA-usedB;
-      const tierA=recentLocationTier(a.name,date), tierB=recentLocationTier(b.name,date);
-      if(tierA!==tierB) return tierA-tierB;
-      const sa = getLocationSortScore(a.name, date), sb = getLocationSortScore(b.name, date);
-      if (sa !== sb) return sa - sb;
+      const pa=priorities[a.name], pb=priorities[b.name];
+      if(pa.queueClass!==pb.queueClass) return pa.queueClass-pb.queueClass;
+      // Counts dominate recency: yesterday costs only one trip; an older
+      // last date breaks equal scores instead of preserving accumulated gaps.
+      if(Math.abs(pa.score-pb.score)>1e-9) return pa.score-pb.score;
+      if(pa.count!==pb.count && !pa.activeCatchUp && !pb.activeCatchUp) return pa.count-pb.count;
+      if(pa.last!==pb.last) return pa.last.localeCompare(pb.last);
       return a.id - b.id;
     });
     // An overdue returnee joins the lower half of the unused queue, never its front.
@@ -620,8 +639,8 @@ function distribute() {
     const promoted=new Set();
     for(const person of [...candidates]) {
       const name=person.name;
-      if(usedLoc.has(name) || lastLocationDate(name,date)!==dateOffset(date,-1) ||
-         getCatchUpUrgency(name,date)<0.5 || !getCatchUpRateAllowance(name,date) ||
+      if(usedLoc.has(name) || !priorities[name].activeCatchUp || lastLocationDate(name,date)!==dateOffset(date,-1) ||
+         getCatchUpUrgency(name,date)<0.5 || !getCatchUpRateAllowance(name,date,plannedTrips) ||
          hasTwoConsecutivePriorDays(name,date)) continue;
       const from=candidates.indexOf(person);
       candidates.splice(from,1);
@@ -634,12 +653,13 @@ function distribute() {
     const previouslyUsed=new Set(usedLoc);
     selected.forEach(p => {
       usedLoc.add(p.name);
+      plannedTrips[p.name]=(plannedTrips[p.name]||0)+1;
     });
     assignments.push({
       location: req.location,
       who: selected.map(p => ({
         name: p.name, num: p.id,
-        reason: `очередь ${candidates.indexOf(p)+1}/${candidates.length}; последний выезд ${lastLocationDate(p.name,date) ? formatDate(lastLocationDate(p.name,date)) : 'не записан'}; всего поездок ${state.counts[p.name]||0}${promoted.has(p.name) ? '; догоняет после отпуска, дополнительное место в середине очереди' : ''}${previouslyUsed.has(p.name) ? '; повторный выезд на другую локацию сегодня' : ''}`
+        reason: `очередь ${candidates.indexOf(p)+1}/${candidates.length}; последний выезд ${lastLocationDate(p.name,date) ? formatDate(lastLocationDate(p.name,date)) : 'не записан'}; всего поездок ${priorities[p.name].count}; балл нагрузки ${priorities[p.name].score.toFixed(1)}${priorities[p.name].tier===1 ? ' (вчера выезжал)' : ''}${priorities[p.name].activeCatchUp ? (priorities[p.name].allowance ? '; ограниченный приоритет после отпуска' : '; лимит дополнительного приоритета после отпуска') : ''}${promoted.has(p.name) ? '; догоняет после отпуска, дополнительное место в середине очереди' : ''}${previouslyUsed.has(p.name) ? '; повторный выезд на другую локацию сегодня' : ''}`
       }))
     });
   }
@@ -721,7 +741,7 @@ function distribute() {
   }
   if (assignments.length) {
     html += '<div style="font-weight:600;color:#1a73e8;">✅ Локации:</div>';
-    html += '<div class="note">Локации заполняются в указанном порядке; число поездок на конкретную локацию не влияет на очередь.</div>';
+    html += '<div class="note">Главный критерий — общая нагрузка; недавние выезды и догоняние после отпуска учитываются. Локации заполняются в указанном порядке; отдельные счётчики локаций не влияют на очередь.</div>';
     for (const a of assignments) {
       html += `<div class="loc-name">${a.location.name}:</div><ul>`;
       for (const w of a.who) html += `<li><span class="num">${w.num}</span>${w.name}<div class="reason">Почему: ${w.reason}</div></li>`;

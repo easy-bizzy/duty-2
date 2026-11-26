@@ -94,3 +94,39 @@ test('editing vacation end recalculates the plan in both directions',()=>{
 test('editing an unrelated future vacation leaves the current plan intact',()=>{
  const run=setup();assert.equal(run('(state.counts.Торопов=50,state.vacations.Репин=[{from:"2026-11-01",to:"2026-11-18"},{from:"2027-01-01",to:"2027-01-10"}],checkVacationReturn("Репин","2026-11-19"),updateVac("Репин",1,"to","2027-01-12"),state.catchUp.Репин.start)'),'2026-11-19');
 });
+test('photo scenario: 15 trips does not beat 8 or 11 just because last trip was earlier',()=>{
+ const run=setup();
+ const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};state.journal=[{date:"2026-11-14",location:"Автозавод",who:["Печерских"]},{date:"2026-11-18",location:"Пятая",who:["Торопов","Репин","Осинкин","Сурнин","Сабуров"]}]; const prior=JSON.stringify(state.journal); document.getElementById("loc1").value="3";distribute();return {who:state.journal[0].who,oldHistory:JSON.stringify(state.journal.slice(1))===prior,counts:state.counts}})()');
+ assert.deepEqual(result.who,['Торопов','Репин','Осинкин']);
+ assert.equal(result.counts.Печерских,15);
+ assert.equal(result.oldHistory,true);
+});
+test('ordinary equal counts prefer older trip and a one-trip deficit beats one day of recency',()=>{
+ const run=setup();
+ assert.equal(run('(state.people.forEach(p=>state.counts[p.name]=10),state.journal=[{date:"2026-11-18",who:["Торопов","Репин","Осинкин","Сабуров","Сурнин"]},{date:"2026-11-17",who:["Печерских"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who[0])'),'Печерских');
+ const next=setup();
+ assert.equal(next('(state.people.forEach(p=>state.counts[p.name]=10),state.counts.Торопов=9,state.journal=[{date:"2026-11-18",who:["Торопов"]},{date:"2026-11-17",who:["Печерских","Репин","Осинкин","Сабуров","Сурнин"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who[0])'),'Торопов');
+});
+test('ordinary workload converges from photographed imbalance over changing daily requests',()=>{
+ const run=setup();
+ const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};for(let n=0;n<20;n++){document.getElementById("planDate").value=dateOffset("2026-11-19",n);document.getElementById("loc1").value=String(2+n%2);distribute()}return state.counts})()');
+ const counts=Object.values(result);assert.ok(Math.max(...counts)-Math.min(...counts)<=1,JSON.stringify(result));
+});
+test('two active vacation returns do not turn their deficit into unlimited priority or select the leader unnecessarily',()=>{
+ const run=setup();
+ const result=run('(()=>{state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15};state.catchUp.Торопов={start:"2026-11-15",deadline:"2026-12-14",initialGap:7};state.catchUp.Репин={start:"2026-11-10",deadline:"2026-12-09",initialGap:4};state.journal=[{date:"2026-11-18",who:["Торопов","Репин"]},{date:"2026-11-15",who:["Осинкин","Сурнин","Сабуров"]},{date:"2026-11-14",who:["Печерских"]}];let before=Object.fromEntries(["Торопов","Репин"].map(n=>[n,getLocationPriority(n,"2026-11-19")]));document.getElementById("loc1").value="3";distribute();return {before,who:state.journal[0].who}})()');
+ assert.ok(!result.who.includes('Печерских'));
+ assert.ok(result.before.Торопов.effectiveCount>12);
+ assert.ok(result.before.Репин.effectiveCount>=11);
+});
+test('an unavailable worker is not chosen and leading worker can still fill required slots',()=>{
+ const run=setup();
+ const who=run('(state.counts={Торопов:8,Репин:11,Осинкин:13,Сурнин:13,Сабуров:14,Печерских:15},state.dayOffs={"2026-11-19":{full:["Торопов","Репин","Осинкин","Сурнин"]}},document.getElementById("loc1").value="2",distribute(),state.journal[0].who)');
+ assert.deepEqual(who,['Сабуров','Печерских']);
+});
+test('planned same-click trips consume catch-up allowance and influence projected workload',()=>{
+ const run=setup();
+ const result=run('(()=>{state.counts.Торопов=1;state.people.filter(p=>p.name!=="Торопов").forEach(p=>state.counts[p.name]=10);state.catchUp.Торопов={start:"2026-11-19",deadline:"2026-12-18",initialGap:9};return {before:getLocationPriority("Торопов","2026-11-19"),after:getLocationPriority("Торопов","2026-11-19",{Торопов:1})}})()');
+ assert.equal(result.before.allowance,true);assert.equal(result.after.allowance,false);
+ assert.equal(result.after.count,2);assert.equal(result.after.tier,2);
+});
