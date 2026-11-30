@@ -671,7 +671,8 @@ function distribute() {
 
   const requests = LOCATIONS.map(loc => ({
     location: loc, need: parseInt(document.getElementById('loc' + loc.id).value) || 0
-  })).filter(r => r.need > 0);
+  })).filter(r => r.need > 0)
+    .sort((a,b) => Number(b.location.id === 3) - Number(a.location.id === 3));
   const loadingNeed = parseInt(document.getElementById('loadingCount').value) || 0;
 
   if (requests.length === 0 && loadingNeed === 0 &&
@@ -786,7 +787,14 @@ function distribute() {
     }
   }
   for (const name of Object.keys(state.catchUp)) {
-    if ((state.counts[name] || 0) >= getPeerAverageTrips(name)) delete state.catchUp[name];
+    if ((state.counts[name] || 0) >= getPeerAverageTrips(name)) {
+      // Retain the completed plan on the affected trips so cancellation can undo completion.
+      for (const entry of state.journal.filter(j=>j.locationBatch===locationBatch && j.who.includes(name))) {
+        if (!entry.completedCatchUp) entry.completedCatchUp = {};
+        entry.completedCatchUp[name] = {...state.catchUp[name]};
+      }
+      delete state.catchUp[name];
+    }
   }
   if (loadingWho.length) {
     state.loadingJournal.unshift({
@@ -818,7 +826,7 @@ function distribute() {
   }
   if (assignments.length) {
     html += '<div style="font-weight:600;color:#1a73e8;">✅ Локации:</div>';
-    html += '<div class="note">Общая нагрузка определяет базовую очередь. После предыдущего выезда отстающий перемещается ближе к середине, остальные — в конец; при нехватке людей повтор разрешён. Догоняние после отпуска ограничено. Отдельные счётчики локаций не влияют на очередь.</div>';
+    html += '<div class="note">Если запрошена Пятая, первые свободные сотрудники из общей очереди назначаются туда. Общая нагрузка определяет базовую очередь. После предыдущего выезда отстающий перемещается ближе к середине, остальные — в конец; при нехватке людей повтор разрешён. Догоняние после отпуска ограничено. Отдельные счётчики локаций не влияют на очередь.</div>';
     for (const a of assignments) {
       html += `<div class="loc-name">${a.location.name}:</div><ul>`;
       for (const w of a.who) html += `<li><span class="num">${w.num}</span>${w.name}<div class="reason">Почему: ${w.reason}</div></li>`;
@@ -866,7 +874,7 @@ function renderJournal() {
     for (const j of state.journal) { if (!byDate[j.date]) byDate[j.date] = []; byDate[j.date].push(j); }
     el.innerHTML = Object.keys(byDate).sort().reverse().map(date => {
       const items = byDate[date];
-      const rows = items.map(j => `<div class="who"><b>${escapeHtml(j.location)}:</b> ${j.who.map(n => getPersonNumber(n) + '. ' + escapeHtml(n)).join(', ')}${j.manual ? ' <i>(ручное)</i>' : ''}</div>${Array.isArray(j.reasons) ? `<details class="why"><summary>Почему этот состав?</summary><div>Локация задана потребностью; личный счётчик по ней не участвует в очереди.</div>${j.reasons.map((reason,i)=>`<div>${escapeHtml(j.who[i]||'')}: ${escapeHtml(reason)}</div>`).join('')}</details>` : ''}`).join('');
+      const rows = items.map(j => `<div class="who"><b>${escapeHtml(j.location)}:</b> ${j.who.map(n => getPersonNumber(n) + '. ' + escapeHtml(n)).join(', ')}${j.manual ? ' <i>(ручное)</i>' : ''}${date >= todayIso() ? `<button class="mini" onclick="cancelLocationEntry(${state.journal.indexOf(j)})">↩️ Отменить этот выезд</button>` : ''}</div>${Array.isArray(j.reasons) ? `<details class="why"><summary>Почему этот состав?</summary><div>Локация задана потребностью; личный счётчик по ней не участвует в очереди.</div>${j.reasons.map((reason,i)=>`<div>${escapeHtml(j.who[i]||'')}: ${escapeHtml(reason)}</div>`).join('')}</details>` : ''}`).join('');
       const note = items[0].note ? `<div class="note">${items[0].note}</div>` : '';
       const canEdit = date === todayIso() || date > todayIso();
       return `<div class="journal-item"><div class="date">${formatDate(date)}</div>${rows}${note}
@@ -889,6 +897,24 @@ function renderJournal() {
         ${canEdit ? `<div class="journal-actions"><button class="mini" onclick="cancelLoadingDay('${date}')">↩️ Отменить</button></div>` : ''}</div>`;
     }).join('');
   }
+}
+function cancelLocationEntry(index) {
+  const entry = state.journal[index];
+  if (!entry || entry.date < todayIso()) return;
+  if (!confirm(`Отменить выезд «${entry.location}» на ${formatDate(entry.date)} для ${entry.who.join(', ')}? Остальные выезды останутся.`)) return;
+  for (const name of entry.who) {
+    state.counts[name] = Math.max(0, (state.counts[name] || 0) - 1);
+    if (state.locCounts[name] && state.locCounts[name][entry.location])
+      state.locCounts[name][entry.location] = Math.max(0, state.locCounts[name][entry.location] - 1);
+  }
+  state.journal.splice(index, 1);
+  for (const [name, plan] of Object.entries(entry.completedCatchUp || {})) {
+    if (!state.catchUp[name] && (state.counts[name] || 0) < getPeerAverageTrips(name) &&
+        (state.processedVacationReturns?.[name] || '') <= plan.start) state.catchUp[name] = {...plan};
+  }
+  if (!saveState()) return;
+  logAction('cancel', {date:entry.date, type:'location', location:entry.location, who:entry.who});
+  renderJournal(); renderStats(); renderPlanTab();
 }
 function cancelDay(date) {
   if (!confirm(`Отменить выезды на ${formatDate(date)}?`)) return;

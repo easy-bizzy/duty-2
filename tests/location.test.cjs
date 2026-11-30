@@ -206,3 +206,28 @@ test('three full locations record every repeat while giving each worker three tr
  for(const entry of result.entries) assert.equal(new Set(entry.who).size,6);
  for(const name of new Set(result.who)) assert.equal(result.who.filter(n=>n===name).length,3);
 });
+test('Fifth receives the first common-queue worker before Autozavod and Fridge',()=>{
+ const initial='state.counts={Осинкин:0,Печерских:1,Репин:0,Сурнин:2,Торопов:3,Сабуров:3};state.journal=[{date:"2026-11-17",location:"Пятая",who:["Репин"]}]';
+ const result=distributeFixture(initial,[2,0,1]);
+ assert.deepEqual(result.entries.find(j=>j.location==='Пятая').who,['Осинкин']);
+ assert.deepEqual(result.entries.find(j=>j.location==='Автозавод').who,['Печерских','Репин']);
+ const fridge=distributeFixture(initial,[0,2,1]);assert.deepEqual(fridge.entries.find(j=>j.location==='Пятая').who,['Осинкин']);
+});
+test('mandatory Fifth worker is kept and remaining queue supplies Autozavod',()=>{
+ const result=distributeFixture('state.manualLoc=[{name:"Репин",location:"Пятая"}]',[2,0,1]);
+ assert.deepEqual(result.entries.filter(j=>j.location==='Пятая').flatMap(j=>j.who),['Репин']);assert.equal(new Set(result.who).size,3);
+});
+test('cancelled Autozavod returns queue and counters to a Fifth-only distribution',()=>{
+ function scenario(needs,cancel) {
+  const run=setup();run('(todayIso=()=>"2026-11-19",confirm=()=>true,renderStats=()=>{},true)');
+  run('(state.counts={Осинкин:0,Печерских:1,Репин:0,Сурнин:2,Торопов:3,Сабуров:3},state.journal=[{date:"2026-11-17",location:"Пятая",who:["Репин"]}],true)');
+  run('(document.getElementById("loc1").value="'+needs+'",document.getElementById("loc3").value="1",distribute(),true)');
+  if(cancel) run('(cancelLocationEntry(state.journal.findIndex(j=>j.location==="Автозавод")),true)');
+  return run('(()=>{const counts={...state.counts};const fifth=state.journal.find(j=>j.date==="2026-11-19"&&j.location==="Пятая");document.getElementById("planDate").value="2026-11-20";document.getElementById("loc1").value="3";distribute();return {counts,fifth:fifth.who,next:state.journal[0].who}})()');
+ }
+ assert.deepEqual(scenario(2,true),scenario(0,false));
+});
+test('cancellation removes only the selected repeat and restores completed catch-up',()=>{
+ const run=setup();const result=run('(()=>{todayIso=()=>"2026-11-19";confirm=()=>true;renderStats=()=>{};state.people.forEach(p=>state.counts[p.name]=1);state.counts.Репин=0;state.catchUp.Репин={start:"2026-11-10",deadline:"2026-12-09",initialGap:1};state.manualLoc=[{name:"Репин",location:"Автозавод"}];distribute();const first=state.journal[0];const completed=!state.catchUp.Репин;state.manualLoc=[{name:"Торопов",location:"Автозавод"}];distribute();cancelLocationEntry(state.journal.indexOf(first));return {completed,plan:state.catchUp.Репин,count:state.counts.Репин,remaining:state.journal.map(j=>j.who)}})()');
+ assert.equal(result.completed,true);assert.equal(result.plan.start,'2026-11-10');assert.equal(result.count,0);assert.deepEqual(result.remaining,[['Торопов']]);
+});
