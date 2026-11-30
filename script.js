@@ -696,28 +696,36 @@ function distribute() {
     state.locCounts[m.name][m.location] = (state.locCounts[m.name][m.location] || 0) + 1;
   }
 
+  // Freeze the common queue once per click, including catch-up and recent-wave rules.
+  const candidates = state.people.filter(p => canGoToLocation(p.name, date));
+  const priorities=Object.fromEntries(candidates.map(p=>[p.name,getLocationPriority(p.name,date,plannedTrips)]));
+  candidates.sort((a, b) => {
+    // Spread one click over the whole crew first, then reuse people for another location.
+    const usedA=usedLoc.has(a.name)?1:0, usedB=usedLoc.has(b.name)?1:0;
+    if(usedA!==usedB) return usedA-usedB;
+    const pa=priorities[a.name], pb=priorities[b.name];
+    if(pa.queueClass!==pb.queueClass) return pa.queueClass-pb.queueClass;
+    // Counts define the base order; recent-wave placement is applied below.
+    // Yesterday costs only one trip, and an older last date breaks equal scores.
+    if(Math.abs(pa.score-pb.score)>1e-9) return pa.score-pb.score;
+    if(pa.count!==pb.count && !pa.activeCatchUp && !pb.activeCatchUp) return pa.count-pb.count;
+    if(pa.last!==pb.last) return pa.last.localeCompare(pb.last);
+    return a.id - b.id;
+  });
+  const queue=placeRecentLocationWorkers(candidates,priorities,previousWave,usedLoc,date,plannedTrips);
+
   for (const req of requests) {
     const locName = req.location.name;
     const manualHere = manualLocData.filter(m=>m.location===locName);
     const manualNames = new Set(manualHere.map(m=>m.name));
     const remaining = Math.max(0,req.need-manualHere.length);
-    const candidates = state.people.filter(p => !manualNames.has(p.name) && canGoToLocation(p.name, date));
-    const priorities=Object.fromEntries(candidates.map(p=>[p.name,getLocationPriority(p.name,date,plannedTrips)]));
-    candidates.sort((a, b) => {
-      // Spread one click over the whole crew first, then reuse people for another location.
-      const usedA=usedLoc.has(a.name)?1:0, usedB=usedLoc.has(b.name)?1:0;
-      if(usedA!==usedB) return usedA-usedB;
-      const pa=priorities[a.name], pb=priorities[b.name];
-      if(pa.queueClass!==pb.queueClass) return pa.queueClass-pb.queueClass;
-      // Counts define the base order; recent-wave placement is applied below.
-      // Yesterday costs only one trip, and an older last date breaks equal scores.
-      if(Math.abs(pa.score-pb.score)>1e-9) return pa.score-pb.score;
-      if(pa.count!==pb.count && !pa.activeCatchUp && !pb.activeCatchUp) return pa.count-pb.count;
-      if(pa.last!==pb.last) return pa.last.localeCompare(pb.last);
-      return a.id - b.id;
-    });
-    const queue=placeRecentLocationWorkers(candidates,priorities,previousWave,usedLoc,date,plannedTrips);
-    const selected = queue.ordered.slice(0, remaining);
+    // Consume the same queue across locations. Reuse only after unused people.
+    const eligible = queue.ordered.filter(p=>!manualNames.has(p.name));
+    const unused = eligible.filter(p=>!usedLoc.has(p.name));
+    const reused = eligible.filter(p=>usedLoc.has(p.name));
+    const tripsThisClick = name => (plannedTrips[name]||0)+manualLocData.filter(m=>m.name===name).length;
+    reused.sort((a,b)=>tripsThisClick(a.name)-tripsThisClick(b.name));
+    const selected = [...unused,...reused].slice(0, remaining);
     if (selected.length < remaining) shortages.push(`${locName}: не хватает ${remaining - selected.length}`);
     const previouslyUsed=new Set(usedLoc);
     selected.forEach(p => {

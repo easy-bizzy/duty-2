@@ -1,6 +1,6 @@
 /* Keep original dutyApp data; never recover by silently creating an empty state. */
 const DutyStorage = (() => {
-  const KEY='dutyApp', VERSION='24-ORACLE';
+  const KEY='dutyApp', VERSION='25-ORACLE';
   let expected, blocked=false, restoring=false;
   function validate(data) {
     if (!data || !Array.isArray(data.people) || !Array.isArray(data.journal)) throw Error('Неверный формат сохранения');

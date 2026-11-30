@@ -176,3 +176,33 @@ test('ordinary imbalance continues to converge under the anti-repeat rule',()=>{
  const counts=Object.values(result);
  assert.ok(Math.max(...counts)-Math.min(...counts)<=2,JSON.stringify(result));
 });
+function distributeFixture(initial, needs) {
+ const run=setup();run('(()=>{'+initial+';return true})()');
+ return run('(()=>{const before=JSON.stringify(state.journal);'+needs.map((n,i)=>`document.getElementById("loc${i+1}").value="${n}";`).join('')+'distribute();const entries=state.journal.filter(j=>j.date==="2026-11-19");return {who:entries.slice().reverse().flatMap(j=>j.who),entries,oldHistory:JSON.stringify(state.journal.filter(j=>j.date!=="2026-11-19"))===before}})()');
+}
+test('reported case: 3 on one location and 2 plus 1 select Osinkin Pecherskikh Repin',()=>{
+ const initial='state.counts={Осинкин:0,Печерских:1,Репин:0,Сурнин:2,Торопов:3,Сабуров:3};state.journal=[{date:"2026-11-17",location:"Пятая",who:["Репин"]}]';
+ const expected=['Осинкин','Печерских','Репин'];
+ for(const needs of [[3,0,0],[2,0,1],[1,0,2],[1,1,1],[0,0,3]]) {
+  const result=distributeFixture(initial,needs);assert.deepEqual(result.who,expected);assert.equal(result.oldHistory,true);
+ }
+});
+test('all partitions of up to six slots preserve queue order including vacation priority',()=>{
+ for(const catchUp of [false,true]) for(let total=1;total<=6;total++) {
+  const initial='state.counts={Осинкин:10,Печерских:11,Репин:5,Сурнин:12,Торопов:8,Сабуров:13};state.journal=[{date:"2026-11-18",who:["Репин","Торопов"]},{date:"2026-11-16",who:["Осинкин","Сурнин","Печерских","Сабуров"]}];'+(catchUp?'state.catchUp.Репин={start:"2026-11-10",deadline:"2026-12-09",initialGap:7};':'');
+  const expected=distributeFixture(initial,[total]).who;
+  for(let a=0;a<=total;a++) for(let b=0;b<=total-a;b++) {
+   const result=distributeFixture(initial,[a,b,total-a-b]);assert.deepEqual(result.who,expected,JSON.stringify({catchUp,total,a,b}));
+  }
+ }
+});
+test('split demand respects absence and keeps mandatory people within the requested total',()=>{
+ const initial='state.dayOffs={"2026-11-19":{full:["Сурнин"]}};state.manualLoc=[{name:"Репин",location:"Автозавод"}]';
+ const together=distributeFixture(initial,[3]);const split=distributeFixture(initial,[2,0,1]);
+ assert.deepEqual(split.who,together.who);assert.equal(split.who.length,3);assert.equal(split.who.filter(n=>n==='Репин').length,1);assert.ok(!split.who.includes('Сурнин'));
+});
+test('three full locations record every repeat while giving each worker three trips',()=>{
+ const result=distributeFixture('',[6,6,6]);assert.equal(result.entries.length,3);
+ for(const entry of result.entries) assert.equal(new Set(entry.who).size,6);
+ for(const name of new Set(result.who)) assert.equal(result.who.filter(n=>n===name).length,3);
+});
