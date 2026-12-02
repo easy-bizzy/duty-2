@@ -407,8 +407,9 @@ function recentLocationTier(name, dateStr) {
   return 0;
 }
 
-// Get the immediately preceding location distribution, not the last loading job.
-// Legacy journals have no batch marker; treat the latest date as one wave.
+// Keep everyone from the latest location date in the recent group. A later
+// click must not erase the earlier trips on that date. Batch IDs still identify
+// individual actions for cancellation, but do not reset next-day priority.
 // A future planned trip never makes a worker recent for an earlier date.
 function lastLocationWave(dateStr) {
   let latest=null;
@@ -416,10 +417,10 @@ function lastLocationWave(dateStr) {
     if(entry.date<=dateStr && entry.who.length && (!latest || entry.date>latest.date)) latest=entry;
   }
   if(!latest) return {members:new Set(),first:null};
-  const batch=Number.isSafeInteger(latest.locationBatch)?latest.locationBatch:null;
-  const entries=state.journal.filter(j=>j.date===latest.date && j.who.length && (batch===null || j.locationBatch===batch));
-  // Journal entries are inserted at the head, so reverse the wave to recover
-  // the first automatic location assignment; a manual-only wave also counts.
+  const entries=state.journal.filter(j=>j.date===latest.date && j.who.length);
+  // Recover the first automatic assignment across the whole date, rather than
+  // the last click; a manual-only date also counts. This preserves trip order
+  // when the same sequence is split over several entries or clicks.
   const chronological=[...entries].reverse();
   const first=(chronological.find(j=>!j.manual)||chronological[0]).who[0];
   return {members:new Set(entries.flatMap(j=>j.who)),first};

@@ -158,12 +158,12 @@ test('when only the previous worker is available, repeated assignment is still p
  const who=run('(state.dayOffs={"2026-11-19":{full:["Репин","Печерских","Сабуров","Сурнин","Осинкин"]}},state.journal=[{date:"2026-11-18",who:["Торопов"]}],document.getElementById("loc1").value="1",distribute(),state.journal[0].who)');
  assert.deepEqual(who,['Торопов']);
 });
-test('new journal wave includes all locations and manual trips in one click; a new click has a different marker',()=>{
+test('recent date includes earlier clicks and manual trips; batch markers remain distinct',()=>{
  const run=setup();
  const r=run('(()=>{state.manualLoc=[{name:"Репин",location:"Автозавод"}];document.getElementById("loc1").value="2";document.getElementById("loc2").value="2";distribute();const first=state.journal.map(j=>({batch:j.locationBatch,who:j.who}));const wave=lastLocationWave("2026-11-19");document.getElementById("loadingCount").value="3";distribute();const afterLoad=[...lastLocationWave("2026-11-19").members];document.getElementById("loc3").value="1";distribute();return {first,members:[...wave.members],head:wave.first,afterLoad,latest:state.journal[0],newWave:[...lastLocationWave("2026-11-19").members]}})()');
  assert.equal(new Set(r.first.map(j=>j.batch)).size,1);
  assert.equal(r.members.length,4);assert.ok(r.members.includes('Репин'));assert.deepEqual(r.afterLoad,r.members);
- assert.notEqual(r.latest.locationBatch,r.first[0].batch);assert.deepEqual(r.newWave,r.latest.who);
+ assert.notEqual(r.latest.locationBatch,r.first[0].batch);assert.deepEqual(new Set(r.newWave),new Set([...r.members,...r.latest.who]));
 });
 test('future dated trips do not alter previous-wave placement for an earlier date',()=>{
  const run=setup();
@@ -230,4 +230,35 @@ test('cancelled Autozavod returns queue and counters to a Fifth-only distributio
 test('cancellation removes only the selected repeat and restores completed catch-up',()=>{
  const run=setup();const result=run('(()=>{todayIso=()=>"2026-11-19";confirm=()=>true;renderStats=()=>{};state.people.forEach(p=>state.counts[p.name]=1);state.counts.Репин=0;state.catchUp.Репин={start:"2026-11-10",deadline:"2026-12-09",initialGap:1};state.manualLoc=[{name:"Репин",location:"Автозавод"}];distribute();const first=state.journal[0];const completed=!state.catchUp.Репин;state.manualLoc=[{name:"Торопов",location:"Автозавод"}];distribute();cancelLocationEntry(state.journal.indexOf(first));return {completed,plan:state.catchUp.Репин,count:state.counts.Репин,remaining:state.journal.map(j=>j.who)}})()');
  assert.equal(result.completed,true);assert.equal(result.plan.start,'2026-11-10');assert.equal(result.count,0);assert.deepEqual(result.remaining,[['Торопов']]);
+});
+
+test('a later click on the same date cannot hide an earlier lagging worker from recent placement',()=>{
+ const run=setup();
+ const result=run('(()=>{state.people.forEach(p=>state.counts[p.name]=20);state.counts.Репин=2;state.journal=[{date:"2026-11-18",location:"Автозавод",who:["Сурнин"],locationBatch:8},{date:"2026-11-18",location:"Пятая",who:["Репин"],locationBatch:7}];document.getElementById("loc3").value="3";distribute();return state.journal[0]})()');
+ assert.equal(result.who[2],'Репин');
+ assert.match(result.reasons[2],/середина очереди, отстаёт/);
+});
+
+test('next-date queue is invariant to all click partitions of the same trip sequence, with catch-up retained',()=>{
+ const names=['Репин','Торопов','Осинкин','Сурнин'];
+ for(const catchUp of [false,true]) {
+  let expected;
+  for(let mask=0;mask<8;mask++) {
+   const groups=[[]];names.forEach((name,i)=>{groups.at(-1).push(name);if(i<3&&(mask&(1<<i)))groups.push([]);});
+   const entries=groups.map((who,i)=>({date:'2026-11-18',location:'Пятая',who,locationBatch:i+1})).reverse();
+   const run=setup();
+   const r=run('(()=>{state.counts={Репин:13,Торопов:11,Осинкин:15,Сурнин:16,Печерских:16,Сабуров:16};state.vacations.Сабуров=[{from:"2026-11-18",to:"2026-12-01"}];state.journal='+JSON.stringify(entries)+';'+(catchUp?'state.catchUp.Торопов={start:"2026-11-17",deadline:"2026-12-16",initialGap:6};':'')+'const plan=JSON.stringify(state.catchUp),before=JSON.stringify(state.journal);document.getElementById("loc3").value="5";distribute();return {who:state.journal[0].who,planUnchanged:plan===JSON.stringify(state.catchUp),historyUnchanged:before===JSON.stringify(state.journal.slice(1))}})()');
+   if(!expected)expected=r.who;
+   assert.deepEqual(r.who,expected,JSON.stringify({catchUp,mask}));
+   assert.equal(r.planUnchanged,true);assert.equal(r.historyUnchanged,true);
+  }
+ }
+});
+
+test('cancelling a separate later click restores the same next-day queue as if it never occurred',()=>{
+ function scenario(extra) {
+  const run=setup();
+  return run('(()=>{todayIso=()=>"2026-11-19";confirm=()=>true;renderStats=()=>{};state.people.forEach(p=>state.counts[p.name]=10);state.manualLoc=[{name:"Репин",location:"Пятая"}];distribute();'+(extra?'state.manualLoc=[{name:"Осинкин",location:"Автозавод"}];distribute();cancelLocationEntry(0);':'')+'const counts={...state.counts};document.getElementById("planDate").value="2026-11-20";document.getElementById("loc3").value="3";distribute();return {counts,who:state.journal[0].who}})()');
+ }
+ assert.deepEqual(scenario(true),scenario(false));
 });
